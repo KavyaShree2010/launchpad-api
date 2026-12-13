@@ -1,0 +1,153 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Only one deploy at a time; a newer push waits for the running one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------
+  test:
+    name: Lint & test (against real Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: launchpad_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U test" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://test:test@localhost:5432/launchpad_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Tests
+        run: pytest --cov=app --cov-report=term-missing --cov-fail-under=85
+      - name: Migrations apply cleanly to Postgres
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+          FLASK_APP: wsgi.py
+        run: flask db upgrade
+
+  # ---------------------------------------------------------------
+  terraform:
+    name: Terraform format & validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+      - run: terraform fmt -check -recursive -diff
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  # ---------------------------------------------------------------
+  docker:
+    name: Docker build & smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --build-arg APP_VERSION=${{ github.sha }} -t launchpad:ci .
+      - name: Run the container with Postgres and hit /health
+        run: |
+          docker network create lp
+          docker run -d --name db --network lp -e POSTGRES_USER=lp -e POSTGRES_PASSWORD=lp -e POSTGRES_DB=lp postgres:16-alpine
+          for i in $(seq 1 20); do docker exec db pg_isready -U lp && break; sleep 2; done
+          docker run -d --name api --network lp -p 8000:8000 \
+            -e DATABASE_URL=postgresql://lp:lp@db:5432/lp \
+            -e JWT_SECRET_KEY=ci-only-secret-0123456789abcdef0123456789 \
+            launchpad:ci
+          for i in $(seq 1 20); do curl -fsS localhost:8000/health && exit 0; sleep 2; done
+          docker logs api; exit 1
+
+  # ---------------------------------------------------------------
+  deploy:
+    name: Deploy to AWS
+    needs: [test, terraform, docker]
+    # Only from main, and only once the AWS setup has been done (repository variables exist).
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    permissions:
+      contents: read
+      id-token: write # lets GitHub prove its identity to AWS (OIDC); no stored keys
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get short-lived AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}
+        run: |
+          docker build --build-arg APP_VERSION=${{ github.sha }} -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
+
+      - name: Roll out on EC2 (via SSM Run Command)
+        run: |
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "${{ vars.EC2_INSTANCE_ID }}" \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy ${{ github.sha }}" \
+            --parameters 'commands=["/opt/launchpad/deploy.sh ${{ github.sha }}"]' \
+            --query Command.CommandId --output text)
+          echo "SSM command: $CMD_ID"
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" \
+              --instance-id "${{ vars.EC2_INSTANCE_ID }}" --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in
+              Pending|InProgress|Delayed) sleep 5 ;;
+              *) break ;;
+            esac
+          done
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "${{ vars.EC2_INSTANCE_ID }}" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text
+          echo "Deploy status: $STATUS"
+          [ "$STATUS" = "Success" ]
+
+      - name: Smoke test the live API
+        run: |
+          for i in $(seq 1 10); do
+            VERSION=$(curl -fsS "${{ vars.APP_URL }}/health" | jq -r .version) || true
+            [ "$VERSION" = "${{ github.sha }}" ] && echo "Live and serving ${VERSION:0:7}" && exit 0
+            sleep 3
+          done
+          echo "Live API is not serving the new version"; exit 1

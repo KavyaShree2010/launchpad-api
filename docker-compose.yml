@@ -1,34 +1,30 @@
-
+# Local development: the API plus a Postgres database.
+# Usage:  cp .env.example .env   then   docker compose up --build
 services:
-  postgres:
-    image: postgres:16
-    container_name: launchpad-db
-    restart: always
-
+  db:
+    image: postgres:16-alpine
     environment:
-      POSTGRES_USER: kavya
-      POSTGRES_PASSWORD: password123
-      POSTGRES_DB: launchpad
-
-    ports:
-      - "5432:5432"
-
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  flask:
+  api:
     build: .
-    container_name: launchpad-api
-
     depends_on:
-      - postgres
-
+      db:
+        condition: service_healthy   # wait until Postgres is actually ready
     ports:
-      - "5000:5000"
-
+      - "8000:8000"
     environment:
-      DATABASE_URL: postgresql://kavya:password123@postgres:5432/launchpad
-      JWT_SECRET_KEY: super-secret-key
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
 
 volumes:
   postgres_data:

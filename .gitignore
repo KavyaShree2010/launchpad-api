@@ -1,29 +1,18 @@
-# Python
 __pycache__/
-*.py[cod]
-*.egg-info/
-
-# Virtual Environment
-venv/
-env/
-
-# Environment Variables
+*.pyc
 .env
-
-# VS Code
-.vscode/
-
-# Mac/Linux
-.DS_Store
-
-# Windows
-Thumbs.db
-
-# Database
 *.db
-
-# Pytest
+instance/
 .pytest_cache/
-
-# Docker
-docker-compose.override.yml
+.ruff_cache/
+.coverage
+coverage.xml
+venv/
+.venv/
+# Terraform
+infra/terraform/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform.lock.hcl.bak

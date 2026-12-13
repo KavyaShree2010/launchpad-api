@@ -1,0 +1,82 @@
+#!/bin/bash
+# Runs once when the EC2 instance first boots: installs Docker and the deploy script.
+# (Terraform template: $${...} is a shell variable, ${...} is filled in by Terraform.)
+set -euxo pipefail
+
+# Retry because the network can blip while the Elastic IP is being attached.
+for i in $(seq 1 30); do
+  dnf install -y docker && break
+  sleep 10
+done
+systemctl enable --now docker
+
+mkdir -p /opt/${project}
+
+cat > /opt/${project}/deploy.sh <<'DEPLOY'
+#!/bin/bash
+# Usage: deploy.sh <image-tag>
+# Pulls the image, starts it, waits for /health, and rolls back if it never gets healthy.
+set -euo pipefail
+
+TAG="$${1:?usage: deploy.sh <image-tag>}"
+REGION="${region}"
+REGISTRY="${ecr_registry}"
+REPO="${ecr_repository}"
+DIR="/opt/${project}"
+NAME="${project}-api"
+
+aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+docker pull "$REPO:$TAG"
+
+# Secrets come from SSM Parameter Store into a root-only env file (never baked into the image).
+umask 077
+{
+  echo "DATABASE_URL=$(aws ssm get-parameter --region "$REGION" --name /${project}/DATABASE_URL --with-decryption --query Parameter.Value --output text)"
+  echo "JWT_SECRET_KEY=$(aws ssm get-parameter --region "$REGION" --name /${project}/JWT_SECRET_KEY --with-decryption --query Parameter.Value --output text)"
+} > "$DIR/app.env"
+
+PREVIOUS="$(cat "$DIR/current_tag" 2>/dev/null || true)"
+
+start() {
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker run -d --name "$NAME" --restart unless-stopped \
+    -p 80:8000 \
+    --env-file "$DIR/app.env" \
+    -e APP_VERSION="$1" \
+    --log-driver awslogs \
+    --log-opt awslogs-region="$REGION" \
+    --log-opt awslogs-group="${log_group}" \
+    --log-opt awslogs-stream="$NAME-$1" \
+    "$REPO:$1"
+}
+
+healthy() {
+  for i in $(seq 1 30); do
+    if curl -fsS http://localhost/health >/dev/null 2>&1; then return 0; fi
+    sleep 3
+  done
+  return 1
+}
+
+start "$TAG"
+if healthy; then
+  echo "$TAG" > "$DIR/current_tag"
+  docker image prune -af --filter "until=72h" >/dev/null || true
+  echo "Deployed $TAG successfully"
+else
+  echo "New version $TAG failed its health check" >&2
+  if [ -n "$PREVIOUS" ]; then
+    echo "Rolling back to $PREVIOUS" >&2
+    start "$PREVIOUS"
+    healthy || echo "Rollback also unhealthy!" >&2
+  fi
+  exit 1
+fi
+DEPLOY
+chmod 700 /opt/${project}/deploy.sh
+
+# If an image has already been pushed, start it right away; otherwise the first
+# GitHub Actions deploy will start it.
+if aws ecr describe-images --region ${region} --repository-name ${project} --image-ids imageTag=latest >/dev/null 2>&1; then
+  /opt/${project}/deploy.sh latest || true
+fi
