@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs once when the EC2 instance first boots: installs Docker and the deploy script.
-# (Terraform template: $${...} is a shell variable, ${...} is filled in by Terraform.)
+# (This is a Terraform template: a double dollar sign is a literal shell dollar sign.)
 set -euxo pipefail
 
 # Retry because the network can blip while the Elastic IP is being attached.
